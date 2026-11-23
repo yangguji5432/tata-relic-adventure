@@ -37,15 +37,19 @@ def run(session,stop,emit,observe=True,continuous=True,max_casts=20,max_minutes=
              max_session_minutes=max_minutes,input_latency_ms=input_latency,
              adaptive_latency=False,calibrate_speed=False,timing_mode='phase')
     detector=Detector(SOURCE/'assets/templates');controller=Controller(cfg)
+    capture=session.capture_bgr if hasattr(type(session),'capture_bgr') else session.capture_game
     controller.reset(time.perf_counter());previous=None;last_report=0;durations=[]
     while not stop.is_set():
         begin=time.perf_counter()
-        image=session.capture_game()
+        image=capture()
         frame_time=getattr(session,'frame_time',begin)
-        observation,_=detector.detect(np.array(image.convert('RGB'))[:,:,::-1].copy())
-        now=time.perf_counter();durations.append(now-begin)
+        captured=time.perf_counter()
+        pixels=image if isinstance(image,np.ndarray) else np.array(image.convert('RGB'))[:,:,::-1].copy()
+        observation,_=detector.detect(pixels)
+        now=time.perf_counter();durations.append((captured-begin,now-captured,now-frame_time))
         if now-last_report>=10:
-            emit('log',f'钓鱼ADB截图+识别平均耗时：{sum(durations)/len(durations):.3f}秒/帧。')
+            grab,recognize,age=(1000*sum(values)/len(durations) for values in zip(*durations))
+            emit('log',f'钓鱼每帧平均：取图 {grab:.1f} 毫秒，识别 {recognize:.1f} 毫秒，画面估计年龄 {age:.1f} 毫秒。')
             last_report=now;durations=[]
         decision=controller.step(observation,frame_time,now)
         reason=f'{labels.get(observation.state,observation.state)}：{decision.reason}'
@@ -68,9 +72,11 @@ def run(session,stop,emit,observe=True,continuous=True,max_casts=20,max_minutes=
                     else:
                         # Re-check frame freshness after the package/display guard as well.
                         check=lambda: not stop.is_set() and time.perf_counter()-frame_time<=2
+                    input_started=time.perf_counter()
                     sent=session.tap('fish_action',before_input=check)
                     if sent:
-                        controller.commit(action,time.perf_counter())
-                        emit('log','ADB操作：'+action+'（安卓触摸）')
+                        finished=time.perf_counter()
+                        controller.commit(action,finished)
+                        emit('log',f'安卓触摸 {action}，等待及发送共 {(finished-input_started)*1000:.0f} 毫秒。')
                     else:emit('log','已跳过过期/未到期钓鱼操作，等待新截图。')
         if stop.wait(max(0,interval-(time.perf_counter()-begin))):return
