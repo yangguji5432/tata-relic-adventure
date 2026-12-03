@@ -13,7 +13,7 @@ import av
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from activity_transport import DesktopFishing, StreamSession
+from activity_transport import StreamSession
 
 
 class StreamTests(unittest.TestCase):
@@ -46,27 +46,6 @@ class StreamTests(unittest.TestCase):
             player.close()
 
 
-class DesktopTests(unittest.TestCase):
-    def test_touch_routes_to_android_and_blocks_after_occlusion(self):
-        stop = threading.Event()
-        client = Mock()
-        session = SimpleNamespace(point=lambda name: (110, 300), client=client,
-                                  target=SimpleNamespace(logical_id=2), stop=stop)
-        area = [0, 0, 240, 426]
-        with patch('activity_transport.window_at', return_value=7) as window, \
-             patch('activity_transport.window_name', return_value=['MuMu', 'Game']), \
-             patch('activity_transport.window_bounds', return_value=area):
-            player = DesktopFishing(session, Mock(), Mock(),
-                                    {'box': area, 'bounds': area, 'window': ['MuMu', 'Game']})
-            player.frame_time = time.perf_counter()
-            self.assertTrue(player.tap('fish_action', lambda: True))
-            client.run.assert_called_once_with(
-                ['shell', 'input', '-d', '2', 'tap', '110', '300'], stop=stop)
-            window.return_value = 8
-            with self.assertRaisesRegex(RuntimeError, '遮挡'):
-                player.tap('fish_action', lambda: True)
-            self.assertEqual(client.run.call_count, 1)
-
     def test_touch_scales_coordinates_and_skips_stale_or_cancelled_input(self):
         session = SimpleNamespace(raw_size=(224, 384), point=lambda name: (110, 300))
         player = StreamSession(session, Mock(), None, observe=False)
@@ -74,6 +53,7 @@ class DesktopTests(unittest.TestCase):
         player.control = Mock()
         fmt = '>BBQiiHHHII'
         try:
+            player.latest = (time.perf_counter(), None)
             player.frame_time = time.perf_counter()-1
             self.assertFalse(player.tap('fish_action', lambda: True))
             player.frame_time = time.perf_counter()
@@ -102,3 +82,13 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual([p[1] for p in packets], [0, 1] if stopped else [0]+[2]*16+[1])
             if not stopped:
                 self.assertGreater(packets[0][4], packets[-1][4])
+
+    def test_wait_for_frame_releases_at_fishing_deadline(self):
+        player = StreamSession(Mock(), Mock(), None, observe=True)
+        sentinel = object()
+        player.latest = player.last_frame = (time.perf_counter(), sentinel)
+        deadline = time.perf_counter() + .01
+        self.assertIsNone(player.capture_bgr_until(deadline))
+        self.assertGreaterEqual(time.perf_counter(), deadline)
+        player.latest = (time.perf_counter(), sentinel)
+        self.assertIs(player.next_frame(), sentinel)

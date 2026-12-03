@@ -1,6 +1,5 @@
 Pillow>=9.1
 numpy>=2.0
 opencv-python-headless>=4.10
-mss>=10.2
 av>=16
 

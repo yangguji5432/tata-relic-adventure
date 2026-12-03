@@ -121,7 +121,10 @@ class Detector:
         parts = []
         for i in range(1, n):
             x, y, w, h, area = map(int, stats[i])
-            if w >= 2 and 4 <= h <= 18 and area >= 10:
+            # A narrow hit zone can downsample to one column in 336px frames.
+            # Only accept a solid, track-centered column, not an isolated speck.
+            narrow = w == 1 and 8 <= h <= 18 and area == h and y <= 12 < y+h
+            if narrow or (w >= 2 and 4 <= h <= 18 and area >= 10):
                 parts.append((x+x0, x+x0+w-1, y+391, h, area))
         if not parts:
             return marker, None, None, False, *bounds
@@ -139,7 +142,7 @@ class Detector:
                 merged.append(p)
         left, right, y, height, area = max(merged, key=lambda a: a[4])
         clear = bool(marker is not None and (marker < left-12 or marker > right+12))
-        return marker, (float(left), float(right)), float(y+height/2), clear, *bounds
+        return marker, (left-.5, right+.5), float(y+height/2), clear, *bounds
 
     def detect(self, image):
         img = normalize(image)

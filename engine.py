@@ -328,29 +328,66 @@ def merge_catalog_readings(catalog, pairs):
             changed.append(name)
     return result, warnings, changed
 
+def confirm_catalog_open(image):
+    width,height=image.size
+    top=image.crop((0,0,width,round(height*.34)))
+    return any('图鉴' in compact(line['text']) for line in ocr(top))
+
+
 def scan_catalog_pages(hwnd, baseline, stop, emit):
-    """Read the top and bottom views, with exactly one scroll between them."""
-    found=dict(baseline)
+    """Read both views from a known scroll position; do not save anything."""
+    if stop.is_set(): return None
+    if not confirm_catalog_open(capture(hwnd)):
+        if stop.is_set(): return None
+        raise RuntimeError('未能确认宝藏图鉴已打开，请打开图鉴后重新扫描。')
+    if stop.is_set(): return None
+    # One screen-height gesture may not reach the top from a settled bottom.
+    for _ in range(2):
+        scroll(hwnd,2400)
+        if stop.wait(.7): return None
+    emit('已回到图鉴顶部，开始读取。')
+
+    confirmed_values={}
+    conflicts=set()
     all_warnings=[]
     for page in ('顶部', '底部'):
         if stop.is_set(): return None
         image=capture(hwnd)
-        pairs=[]
+        page_values={}
         for column in catalog_columns(image):
             if stop.is_set(): return None
-            pairs.append(read_catalog_column(column))
+            first, second=read_catalog_column(column)
+            for name in sorted(set(first) | set(second)):
+                a,b=first.get(name),second.get(name)
+                if a is None or b is None or a!=b:
+                    all_warnings.append(f'{name} 在{page}双次识别不一致，建议核对。')
+                    continue
+                if name in page_values and page_values[name]!=a:
+                    conflicts.add(name)
+                page_values[name]=a
         require_focus(hwnd)
         if stop.is_set(): return None
-        found, warnings, accepted=merge_catalog_readings(found,pairs)
-        all_warnings.extend(warnings)
-        emit(f'扫描{page}画面，双次识别一致 {len(accepted)} 项：'+ '、'.join(accepted))
-        for warning in warnings: emit('请核对：'+warning)
+        new_names=page_values.keys()-confirmed_values.keys()
+        disagreements={name for name in page_values.keys() & confirmed_values.keys()
+                       if page_values[name]!=confirmed_values[name]}
+        conflicts.update(disagreements)
+        confirmed_values.update(page_values)
+        emit(f'扫描{page}画面：双次识别一致 {len(page_values)} 项，新增 {len(new_names)} 项。')
         if page == '顶部':
-            if stop.is_set(): return None
             scroll(hwnd,-2400)
-            emit('已滚动，等待 2 秒让画面回正后扫描底部。')
+            emit('已向下滚动，等待 2 秒让画面回正后扫描底部。')
             if stop.wait(2): return None
-    return found, all_warnings
+        elif not new_names and len(confirmed_values.keys()-conflicts)<20:
+            all_warnings.append('底部没有新增条目且图鉴未扫全；请核对图鉴滚动位置和 OCR 结果。')
+    for name in sorted(conflicts):
+        all_warnings.append(f'{name} 多次读到不同分数，保留原值。')
+        confirmed_values.pop(name,None)
+    found,warnings,accepted=merge_catalog_readings(baseline,[(confirmed_values,confirmed_values)])
+    all_warnings.extend(warnings)
+    if len(accepted)<20:
+        all_warnings.append(f'本次只确认 {len(accepted)}/20 项；未确认的条目保留原值。')
+    for warning in all_warnings: emit('请核对：'+warning)
+    return found,all_warnings,set(accepted)
 
 def require_focus(unused=None):
     if SESSION is None: raise RuntimeError('请先连接并绑定游戏。')

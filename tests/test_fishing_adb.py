@@ -65,3 +65,43 @@ class RunnerTests(unittest.TestCase):
     def test_pause_decision_prevents_touch(self):
         session,controller=self.run_mock(pause=True)
         session.tap.assert_not_called()
+
+
+class ShortWindowTests(unittest.TestCase):
+    def test_one_column_target_at_track_center_is_recognized(self):
+        _,_,Detector,_,_=fish.components()
+        pixels=np.zeros((600,336,3),dtype=np.uint8)
+        pixels[399:409,172]=(27,220,230)
+        _,target,_,_,_,_=Detector.timing_details(pixels)
+        self.assertEqual(target,(171.5,172.5))
+        pixels[399:409,172]=0
+        pixels[399:402,173]=(27,220,230)
+        self.assertIsNone(Detector.timing_details(pixels)[1])
+
+    def test_stream_keeps_predictive_deadline_while_waiting_for_next_frame(self):
+        trigger=threading.Event()
+        pixels=np.zeros((1,1,3),dtype=np.uint8)
+        class Session:
+            frame_time=1.
+            def capture_bgr(self):
+                return pixels
+            def capture_bgr_until(self,until=None):
+                self.deadline=until
+                return None
+            def tap(self,name,before_input):
+                self.sent=before_input()
+                trigger.set()
+                return self.sent
+        session=Session()
+        controller=Mock()
+        controller.step.return_value=SimpleNamespace(action='HIT',reason='黄条',pause=False,send_at=1.013)
+        controller.phase.plan.return_value={'action':'HIT','round_id':1,'send_at':1.013,'valid_until':1.016}
+        detector=Mock()
+        detector.detect.return_value=(SimpleNamespace(state='TIMING'),None)
+        ticks=iter((1.,1.,1.,1.,1.013,1.013,1.013,1.013,1.013,1.013,1.013))
+        with patch.object(fish,'components',return_value=({},Mock(return_value=controller),Mock(return_value=detector),{},np)), \
+             patch.object(fish.time,'perf_counter',side_effect=lambda:next(ticks,1.013)):
+            fish.run(session,trigger,lambda *event:None,observe=False,interval=0)
+        self.assertEqual(session.deadline,1.013)
+        self.assertTrue(session.sent)
+        controller.commit.assert_called_once()

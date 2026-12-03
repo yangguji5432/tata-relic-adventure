@@ -34,13 +34,13 @@ class ActivityExclusionTests(unittest.TestCase):
     def ui(self):
         ui=app.App.__new__(app.App);ui.worker=None;return ui
 
-    def test_adb_fishing_worker_blocks_other_activity(self):
+    def test_fishing_worker_blocks_other_activity(self):
         ui=self.ui();ui.worker=Mock();ui.worker.is_alive.return_value=True
         self.assertTrue(ui.busy())
         with patch('app.messagebox.showinfo'):
             self.assertFalse(ui.idle())
 
-    def test_other_activity_blocks_adb_fishing(self):
+    def test_other_activity_blocks_fishing(self):
         ui=self.ui();ui.worker=Mock();ui.worker.is_alive.return_value=True;ui.get_session=Mock()
         with patch('app.messagebox.showinfo'):
             ui.start_fishing()
@@ -49,3 +49,31 @@ class ActivityExclusionTests(unittest.TestCase):
     def test_stop_signals_shared_adb_worker(self):
         ui=self.ui();ui.stop=threading.Event();ui.status=Mock()
         ui.request_stop();self.assertTrue(ui.stop.is_set())
+
+
+    def test_activity_entry_ignores_legacy_mode_and_uses_shared_stream(self):
+        from contextlib import nullcontext
+        with tempfile.NamedTemporaryFile() as fake_server:
+            ui=self.ui()
+            ui.q=Mock()
+            ui.stream_server=Mock()
+            ui.stream_server.get.return_value=fake_server.name
+            ui.settings={'fish_mode':'desktop','activity_mode':'adb'}
+            session=Mock()
+            stream=Mock()
+            fn=Mock()
+            ui.begin=Mock(side_effect=lambda label,work,delay:work())
+            with patch('app.activity_transport.transport',return_value=nullcontext(stream)) as transport:
+                ui.run_activity('钓鱼助手',fn,session=session,observe=True,max_size=960)
+            transport.assert_called_once_with(session,fake_server.name,True,960)
+            fn.assert_called_once_with(stream)
+
+    def test_missing_scrcpy_server_does_not_start_fallback_activity(self):
+        ui=self.ui()
+        ui.stream_server=Mock()
+        ui.stream_server.get.return_value=''
+        ui.begin=Mock()
+        with patch('app.messagebox.showerror') as error:
+            ui.run_activity('围猎萨满',Mock(),session=Mock())
+        error.assert_called_once()
+        ui.begin.assert_not_called()

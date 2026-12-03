@@ -1,6 +1,4 @@
-"""Shared activity transport and optional Windows capture for fishing."""
-import ctypes
-from ctypes import wintypes
+"""Shared scrcpy video stream and persistent touch for all activities."""
 from fractions import Fraction
 import math
 import secrets
@@ -12,38 +10,11 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
-from PIL import Image
 
 from adb_backend import AdbError
 
 SCRCPY_VERSION = '3.3.4'
 FRESH_SECONDS = .18
-
-
-def window_at(x, y):
-    user = ctypes.windll.user32
-    user.WindowFromPhysicalPoint.argtypes = (wintypes.POINT,)
-    user.WindowFromPhysicalPoint.restype = wintypes.HWND
-    user.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
-    user.GetAncestor.restype = wintypes.HWND
-    return user.GetAncestor(user.WindowFromPhysicalPoint(wintypes.POINT(x, y)), 2)
-
-
-def window_name(hwnd):
-    user = ctypes.windll.user32
-    title = ctypes.create_unicode_buffer(512)
-    name = ctypes.create_unicode_buffer(256)
-    user.GetWindowTextW(wintypes.HWND(hwnd), title, len(title))
-    user.GetClassNameW(wintypes.HWND(hwnd), name, len(name))
-    return [name.value, title.value]
-
-
-def window_bounds(hwnd):
-    rect = wintypes.RECT()
-    if not ctypes.windll.dwmapi.DwmGetWindowAttribute(
-            wintypes.HWND(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect)):
-        return [rect.left, rect.top, rect.right, rect.bottom]
-    raise AdbError('无法读取 MuMu 窗口位置，请重新框选。')
 
 
 class TargetWatch:
@@ -71,50 +42,6 @@ class TargetWatch:
             raise AdbError('任务已停止。')
         if time.monotonic() - self.session.last_check > 1.2:
             raise AdbError('无法及时确认安卓游戏画面，任务已暂停。')
-
-
-class DesktopFishing:
-    def __init__(self, session, watch, screen, calibration):
-        self.session = session
-        self.watch = watch
-        self.screen = screen
-        x0, y0, x1, y1 = calibration['box']
-        self.area = dict(left=x0, top=y0, width=x1-x0, height=y1-y0)
-        self.probes = [
-            (x, y) for x in (x0+2, (x0+x1)//2, x1-3)
-            for y in (y0+2, (y0+y1)//2, y1-3)
-        ]
-        self.window = window_at(*self.probes[4])
-        self.bounds = calibration['bounds']
-        if not self.window or window_name(self.window) != calibration['window']:
-            raise AdbError('前台选区找不到已校准的窗口，请显示 MuMu 或重新框选。')
-        self.check_visible()
-
-    def check_visible(self):
-        if (window_bounds(self.window) != self.bounds
-                or any(window_at(x, y) != self.window for x, y in self.probes)):
-            raise AdbError('前台钓鱼选区被遮挡或窗口位置已变，请显示完整画面后重启。')
-
-    def capture_game(self):
-        import numpy as np
-        self.watch.check()
-        self.check_visible()
-        started = time.perf_counter()
-        shot = self.screen.grab(self.area)
-        self.frame_time = (started + time.perf_counter()) / 2
-        return np.asarray(shot)[:, :, :3]
-
-    def tap(self, name, before_input):
-        if not before_input():
-            return False
-        self.watch.check()
-        self.check_visible()
-        if time.perf_counter() - self.frame_time > FRESH_SECONDS:
-            return False
-        x, y = self.session.point(name)
-        self.session.client.run(['shell', 'input', '-d', str(self.session.target.logical_id),
-                                 'tap', str(x), str(y)], stop=self.session.stop)
-        return True
 
 
 def read_exact(conn, size):
@@ -243,21 +170,29 @@ class StreamSession:
         if self.error is not None:
             raise AdbError(f'后台视频中断，任务已暂停。{self.error}') from self.error
 
-    def next_frame(self):
+    def next_frame(self, until=None):
         deadline = time.monotonic()+4
         with self.condition:
             while True:
                 self.guard()
+                remaining = None if until is None else until-time.perf_counter()
+                if remaining is not None and remaining <= 0:
+                    return None
                 if self.latest is not None and self.latest is not self.last_frame:
                     self.last_frame = self.latest
                     self.frame_time, frame = self.latest
                     return frame
                 if time.monotonic() >= deadline:
                     raise AdbError('后台视频长时间没有新帧，任务已暂停。')
-                self.condition.wait(.05)
+                self.condition.wait(.05 if remaining is None else min(.05, remaining))
 
     def capture_bgr(self):
-        frame = self.next_frame()
+        return self.capture_bgr_until()
+
+    def capture_bgr_until(self, until=None):
+        frame = self.next_frame(until)
+        if frame is None:
+            return None
         l, t, r, b = self.scaled_box()
         return frame.to_ndarray(format='bgr24')[t:b, l:r]
 
@@ -286,12 +221,14 @@ class StreamSession:
             raise AdbError('后台视频没有及时更新，任务已暂停。')
 
     def tap(self, name, before_input=None):
+        self.require_control()
+        x, y = self.session.point(name)
+        packet = self.packet_at(0, x, y) + self.packet_at(1, x, y)
         if before_input is not None:
             if not before_input() or time.perf_counter() - self.frame_time > FRESH_SECONDS:
                 return False
-        self.require_control()
-        x, y = self.session.point(name)
-        self.control.sendall(self.packet_at(0, x, y) + self.packet_at(1, x, y))
+            self.guard()
+        self.control.sendall(packet)
         return True
 
     def swipe_catalog(self, down=True):
@@ -343,24 +280,16 @@ class StreamSession:
 
 
 @contextmanager
-def transport(session, mode='stream', calibration=None, server=None, observe=True, max_size=1600):
+def transport(session, server, observe=True, max_size=1600):
+    # One bootstrap screenshot validates the bound Android display and its exact
+    # calibration size. Every activity frame after that comes from scrcpy.
     session.raw_capture()
-    if mode == 'adb':
-        yield session
-        return
     watch = TargetWatch(session)
     watch.thread.start()
+    stream = StreamSession(session, watch, Path(server), observe, max_size)
     try:
-        if mode == 'desktop':
-            import mss
-            with mss.MSS() as screen:
-                yield DesktopFishing(session, watch, screen, calibration)
-        else:
-            stream = StreamSession(session, watch, Path(server), observe, max_size)
-            try:
-                stream.start()
-                yield stream
-            finally:
-                stream.close()
+        stream.start()
+        yield stream
     finally:
         watch.closed.set()
+        stream.close()

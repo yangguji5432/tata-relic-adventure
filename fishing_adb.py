@@ -1,6 +1,6 @@
 """GPL-3.0-only. tt_fish detector/controller reused with guarded Android ADB touches.
 Source: https://github.com/zz11-m/tt_fish, zz11-m and contributors.
-This adapter replaces foreground screenshot/space input; no Windows game input.
+Production activities use shared Android video and persistent input.
 """
 import time
 from pathlib import Path
@@ -16,7 +16,8 @@ def components():
     import numpy as np
     return DEFAULTS,Controller,Detector,LABELS,np
 
-def timing_ready(controller,stop,now=time.perf_counter):
+def timing_ready(controller,stop,now=None):
+    now=now or time.perf_counter
     # Re-plan AFTER the Android package/display guard; never fire a stale HIT.
     plan=controller.phase.plan(now())
     if plan.get('action')!='HIT':return False
@@ -28,7 +29,8 @@ def timing_ready(controller,stop,now=time.perf_counter):
     deadline=plan.get('valid_until')
     if deadline is not None and current>deadline:return False
     check=controller.phase.plan(current)
-    return check.get('action')=='HIT' and check.get('send_at',current)<=current+.003
+    return (check.get('action')=='HIT' and check.get('round_id')==plan.get('round_id')
+            and check.get('send_at',current)<=current+.001)
 
 def run(session,stop,emit,observe=True,continuous=True,max_casts=20,max_minutes=15,
         auto_timing=True,input_latency=150,interval=.1):
@@ -38,10 +40,27 @@ def run(session,stop,emit,observe=True,continuous=True,max_casts=20,max_minutes=
              adaptive_latency=False,calibrate_speed=False,timing_mode='phase')
     detector=Detector(SOURCE/'assets/templates');controller=Controller(cfg)
     capture=session.capture_bgr if hasattr(type(session),'capture_bgr') else session.capture_game
+    capture_until=getattr(type(session),'capture_bgr_until',None)
+    pending_until=None
     controller.reset(time.perf_counter());previous=None;last_report=0;durations=[]
+    def send_action(action,check):
+        input_started=time.perf_counter()
+        sent=session.tap('fish_action',before_input=check)
+        if sent:
+            finished=time.perf_counter()
+            controller.commit(action,finished)
+            emit('log',f'安卓触摸 {action}，等待及发送共 {(finished-input_started)*1000:.0f} 毫秒。')
+        else:emit('log','已跳过过期/未到期钓鱼操作，等待新截图。')
     while not stop.is_set():
         begin=time.perf_counter()
-        image=capture()
+        if capture_until is not None and pending_until is not None:
+            image=capture_until(session,pending_until)
+            pending_until=None
+            if image is None:
+                send_action('HIT',lambda:timing_ready(controller,stop))
+                continue
+        else:
+            image=capture()
         frame_time=getattr(session,'frame_time',begin)
         captured=time.perf_counter()
         pixels=image if isinstance(image,np.ndarray) else np.array(image.convert('RGB'))[:,:,::-1].copy()
@@ -64,19 +83,16 @@ def run(session,stop,emit,observe=True,continuous=True,max_casts=20,max_minutes=
                 else:
                     action=decision.action
                     if action=='HIT':
-                        # Distant plans are observed again rather than blocking on old frames.
-                        if decision.send_at is not None and decision.send_at-now>.25:
+                        if capture_until is not None and decision.send_at is not None and decision.send_at>now:
+                            # Keep using fresh video until the predicted send time. If no
+                            # frame arrives, wake at the deadline rather than a frame late.
+                            pending_until=decision.send_at
+                            continue
+                        if decision.send_at is not None and decision.send_at-now>.1:
                             if stop.wait(min(interval,.1)):return
                             continue
                         check=lambda:timing_ready(controller,stop)
                     else:
-                        # Re-check frame freshness after the package/display guard as well.
                         check=lambda: not stop.is_set() and time.perf_counter()-frame_time<=2
-                    input_started=time.perf_counter()
-                    sent=session.tap('fish_action',before_input=check)
-                    if sent:
-                        finished=time.perf_counter()
-                        controller.commit(action,finished)
-                        emit('log',f'安卓触摸 {action}，等待及发送共 {(finished-input_started)*1000:.0f} 毫秒。')
-                    else:emit('log','已跳过过期/未到期钓鱼操作，等待新截图。')
+                    send_action(action,check)
         if stop.wait(max(0,interval-(time.perf_counter()-begin))):return
