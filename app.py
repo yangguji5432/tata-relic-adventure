@@ -36,6 +36,7 @@ class App(engine.Runner):
         self.protected=tk.StringVar(value=str(self.settings.get('protected',60)))
         self.continuous=tk.BooleanVar(value=self.settings.get('continuous',False));self.observe=tk.BooleanVar(value=True)
         self.status=tk.StringVar(value='先绑定当前游戏并校准完整游戏区域。')
+        self.relic_chance=tk.StringVar(value='本次识别胜率：等待敌人选择画面')
         self.binding=tk.StringVar(value='未连接或绑定。')
         panel=ttk.Frame(root,padding=10);panel.pack(fill='x')
         ttk.Label(panel,text='ADB 路径：').grid(row=0,column=0,sticky='w')
@@ -134,6 +135,10 @@ class App(engine.Runner):
         ttk.Label(options,text='%').pack(side='left')
         ttk.Checkbutton(options,text='结算后继续下一局',variable=self.continuous).pack(side='left',padx=12)
         ttk.Checkbutton(options,text='仅观察，不点击',variable=self.observe).pack(side='left',padx=8)
+        ttk.Label(relic,text='胜率不高于当前阈值时撤离。确认图鉴破纪录并成功保存后，本局才用保护阈值。',
+                  padding=(10,1),wraplength=890,justify='left').pack(fill='x')
+        ttk.Label(relic,textvariable=self.relic_chance,padding=(10,5),wraplength=890,
+                  foreground='#075d90',justify='left').pack(fill='x')
         buttons=ttk.Frame(relic,padding=(10,5));buttons.pack(fill='x')
         for text,fn in [('打开游戏图鉴',self.open_catalog),('扫描图鉴',self.scan),('保存图鉴',self.save_catalog),('恢复图鉴',self.restore_catalog),('导入图鉴',self.import_catalog),('启动（3秒后）',self.start),('停止 F9',self.request_stop)]:
             ttk.Button(buttons,text=text,command=fn).pack(side='left',padx=2)
@@ -381,6 +386,8 @@ class App(engine.Runner):
             self.settings.update({'normal':a,'protected':b,'continuous':self.continuous.get()});self.save_settings()
         except Exception as e:messagebox.showerror('无法启动',str(e));return
         continuous=self.continuous.get();observe=self.observe.get()
+        if self.worker is None or not self.worker.is_alive():
+            self.relic_chance.set('本次识别胜率：等待敌人选择画面')
         self.run_relic('遗迹探险',lambda:self.run_game(None,catalog,a,b,continuous,observe),delay=3,observe=observe)
     def request_stop(self):
         self.stop.set();self.status.set('正在停止；围猎已锁定时，请手动退出场地停止游戏自动攻击。')
@@ -436,6 +443,7 @@ class App(engine.Runner):
             while True:
                 key,value=self.q.get_nowait()
                 if key=='status':self.status.set(value)
+                elif key=='relic_chance':self.relic_chance.set(value)
                 elif key=='log':
                     self.logs.configure(state='normal');self.logs.insert('end',time.strftime('%H:%M:%S ')+value+'\n');self.logs.see('end');self.logs.configure(state='disabled')
                 elif key=='devices':

@@ -1,6 +1,7 @@
 import json, os, re, subprocess, tempfile, time, math
+from dataclasses import dataclass
 from pathlib import Path
-from PIL import ImageOps
+from PIL import ImageChops, ImageOps, ImageStat
 import visual
 
 ROOT=Path(__file__).resolve().parent
@@ -69,6 +70,13 @@ def read_chance(lines):
 
 def should_retreat(chance, threshold):
     return chance <= threshold
+
+
+def relic_chance_summary(chance, threshold, protected, readings, decision):
+    mode = '保护' if protected else '普通'
+    rate = '未确认' if chance is None else f'{chance}%'
+    samples = ' / '.join(f'{reading}%' for reading in readings) or '无有效读数'
+    return f'本次识别胜率：{rate}（读数：{samples}）｜{mode}撤离阈值：≤{threshold}%｜{decision}'
 
 def is_placeholder(name):
     return bool(re.fullmatch(r'\?\?\? #\d+', name))
@@ -417,6 +425,53 @@ def wait_game(unused,stop,seconds):
     return False
 
 
+RETREAT_CONFIRM_SECONDS = 10
+RETREAT_EXIT_SCREENS = {'result', 'home'}
+
+
+def encounter_signature(image):
+    """Compare the enemy panel, not the labels already checked by OCR."""
+    return _crop_ratio(image, (.18, .24, .82, .67)).convert('RGB').resize((32, 32))
+
+
+def retreat_button_visible(lines, image):
+    if LAST_DETECTION.get('scores', {}).get('retreat', 0) >= .76:
+        return True
+    width, height = image.size
+    for line in lines:
+        x, y = line.get('x'), line.get('y')
+        if x is None or y is None:
+            continue
+        cx = (x + line.get('w', 0)/2)/width
+        cy = (y + line.get('h', 0)/2)/height
+        if .08 <= cx <= .44 and .68 <= cy <= .86 and compact(line['text']) in ('撤离', '撒离'):
+            return True
+    return False
+
+
+@dataclass
+class PendingRetreat:
+    chance: int
+    floor: int | None
+    signature: object
+    readings: tuple
+    deadline: float
+    retried: bool = False
+    same_frames: int = 0
+    exit_kind: str | None = None
+    different_enemy_seen: bool = False
+
+    def same_encounter(self, image, lines, chance):
+        floor = read_floor(lines)
+        if (floor is not None and self.floor is not None and floor != self.floor
+                or chance is not None and chance != self.chance):
+            self.different_enemy_seen = True
+        if self.different_enemy_seen or chance != self.chance or floor != self.floor:
+            return False
+        diff = ImageChops.difference(self.signature, encounter_signature(image))
+        return max(ImageStat.Stat(diff).mean) <= 10 and retreat_button_visible(lines, image)
+
+
 class Runner:
     def run_game(self,hwnd,catalog,a,b,continuous,observe):
         protected=False; pending={}; previous=None; repeat=0; last_action=0; unknown_since=None; recorded=False; entered=False
@@ -426,6 +481,17 @@ class Runner:
         unknown_next_space=None
         next_scan=0
         last_treasure_read=None
+        last_chance_summary=None
+        retreat_pending=None
+
+        def report_chance(chance, decision, readings=None):
+            nonlocal last_chance_summary
+            if readings is None: readings=LAST_DETECTION.get('chance_reads',[])
+            summary=relic_chance_summary(chance,b if protected else a,protected,readings,decision)
+            if summary!=last_chance_summary:
+                self.q.put(('relic_chance',summary))
+                last_chance_summary=summary
+
         self.q.put(('status','仅观察检查中，不发送游戏按键。' if observe else '自动探险运行中；Windows 切换窗口不暂停；F9 可停止。'))
         while not self.stop.is_set():
             remaining=next_scan-time.monotonic()
@@ -439,10 +505,44 @@ class Runner:
             if kind=='enemy': self.q.put(('log','胜率校对读数：'+str(LAST_DETECTION.get('chance_reads',[]))))
             if kind=='home': self.q.put(('log','主页文字辅助标识：'+('、'.join(home_signals(lines)) or '未读取到，参考图像判断')))
             self.q.put(('log','识别：'+kind+' | '+' / '.join(compact(x['text']) for x in lines)[:200]))
-            detail = (kind,read_chance(lines)) if kind=='enemy' else (kind,)
+            frame_chance=read_chance(lines) if kind=='enemy' else None
+            if retreat_pending is not None:
+                # Until the expected exit is observed, do not enter any other
+                # action branch, including the generic unknown-screen click.
+                state=retreat_pending
+                if kind in RETREAT_EXIT_SCREENS and kind==state.exit_kind:
+                    label='结算' if kind=='result' else '活动主页'
+                    report_chance(state.chance,f'判定：撤离，已确认到达{label}',state.readings)
+                    self.q.put(('log',f'撤离确认成功：连续两帧识别为{label}。'))
+                    self.q.put(('status','已确认撤离，继续检查活动画面。'))
+                    retreat_pending=None
+                    last_detail=(kind,)
+                    repeat=1  # Feed the already confirmed screen to the normal flow.
+                else:
+                    state.exit_kind=kind if kind in RETREAT_EXIT_SCREENS else None
+                    if time.monotonic() >= state.deadline:
+                        report_chance(state.chance,'判定：撤离，未确认成功，已暂停',state.readings)
+                        raise RuntimeError('未能确认撤离成功；请检查游戏当前画面和「校准点击位置」中的撤离点位。')
+                    if not state.retried:
+                        state.same_frames=(state.same_frames+1 if kind=='enemy'
+                                           and state.same_encounter(image,lines,frame_chance) else 0)
+                        if state.same_frames>=2:
+                            if not send_key(hwnd,'a',self.stop): return
+                            state.retried=True
+                            now=time.monotonic()
+                            state.deadline=now+RETREAT_CONFIRM_SECONDS
+                            next_scan=now+1
+                            report_chance(state.chance,'判定：撤离，已补点一次，等待确认',state.readings)
+                            self.q.put(('log','同一遇敌画面仍有撤离按钮，已补点一次。'))
+                    continue
+            if kind=='enemy':
+                report_chance(frame_chance,'等待确认，不操作' if frame_chance is None else '等待下一帧确认')
+            else:
+                last_chance_summary=None
+            detail = (kind,frame_chance) if kind=='enemy' else (kind,)
             previous_treasure_read=last_treasure_read
             last_treasure_read=identify(lines,catalog) if kind=='treasure' else None
-            unread=not observe and ((kind=='enemy' and read_chance(lines) is None) or (kind=='home' and read_multiplier(lines) is None))
+            unread=not observe and ((kind=='enemy' and frame_chance is None) or (kind=='home' and read_multiplier(lines) is None))
             if unread:
                 if number_unread_since is None: number_unread_since=time.monotonic()
                 if time.monotonic()-number_unread_since>15: raise RuntimeError('画面已确认，但胜率或倍率连续读取不一致，已暂停。')
@@ -476,6 +576,7 @@ class Runner:
                 self.q.put(('log','画面已重新确认，停止未知画面继续重试。'))
                 unknown_since=None;unknown_next_space=None
             if observe:
+                if kind=='enemy': report_chance(frame_chance,'仅观察，不点击')
                 label={'home':'活动主页','forward':'准备前进','enemy':'撤离/战斗选择','treasure':'宝藏展示','buff':'增益展示','result':'结算'}.get(kind,kind)
                 self.q.put(('status',f'检查完成：{label}，没有操作。要自动探险请取消“仅观察”。'))
                 return
@@ -520,14 +621,28 @@ class Runner:
                 if not send_key(hwnd,'space',self.stop): return
                 self.q.put(('log','后台点击收下/继续。'))
             elif kind=='enemy':
-                chance=read_chance(lines)
+                chance=frame_chance
                 if chance is None: raise RuntimeError('无法可靠读取胜率，请手动处理。')
                 threshold=b if protected else a
                 retreat=should_retreat(chance,threshold)
-                self.q.put(('log',f'胜率 {chance}%，阈值 {threshold}%：'+('撤离' if retreat else '战斗')))
-                key='a' if retreat else 'd'
-                if not send_key(hwnd,key,self.stop): return
-                self.q.put(('log','已后台点击'+('撤离' if retreat else '战斗')+'，继续每秒识别。'))
+                report_chance(chance,'判定：撤离' if retreat else '判定：战斗')
+                mode='保护' if protected else '普通'
+                self.q.put(('log',f'胜率 {chance}%，阈值 {threshold}%（{mode}；普通 {a}%，保护 {b}%）：'
+                            +('撤离' if retreat else '战斗')))
+                if retreat:
+                    signature=encounter_signature(image)
+                    if not send_key(hwnd,'a',self.stop): return
+                    now=time.monotonic()
+                    retreat_pending=PendingRetreat(chance,read_floor(lines),signature,
+                                                   tuple(LAST_DETECTION.get('chance_reads',())),
+                                                   now+RETREAT_CONFIRM_SECONDS)
+                    next_scan=now+1
+                    report_chance(chance,'判定：撤离，已发出点击，等待画面确认')
+                    self.q.put(('log','已发出撤离点击，等待结算或活动主页；不发送继续或战斗。'))
+                    self.q.put(('status','已发出撤离点击，正在确认游戏画面；F9 可停止。'))
+                else:
+                    if not send_key(hwnd,'d',self.stop): return
+                    self.q.put(('log','已后台点击战斗，继续每秒识别。'))
             else:
                 continue
             last_action=time.monotonic(); previous=None; last_detail=None; repeat=0
