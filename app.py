@@ -438,12 +438,43 @@ class App(engine.Runner):
             down=bool(query(0x78)&0x8000)
             if down and not prev:self.stop.set();self.q.put(('status','已请求 F9 停止；围猎已锁定时，请手动退出场地停止游戏自动攻击。'))
             prev=down;self.closed.wait(.08)
+    def show_multiplier_confirmation(self, request):
+        if self.stop.is_set() or request.done.is_set():
+            return
+        prompt=tk.Toplevel(self.root)
+        prompt.title('确认高倍开局')
+        prompt.transient(self.root)
+        prompt.resizable(False,False)
+        area=ttk.Frame(prompt,padding=16);area.pack(fill='both')
+        ttk.Label(area,text=f'当前不是 1 倍场，识别到 {request.multiplier} 倍。\n是否按这个倍率开始本局？',
+                  justify='left').pack(anchor='w')
+        ttk.Label(area,text='只确认本局，不自动修改游戏倍率。',padding=(0,7)).pack(anchor='w')
+        buttons=ttk.Frame(area);buttons.pack(anchor='e')
+        def finish(approved=False):
+            if not request.done.is_set():
+                request.approved=approved and not self.stop.is_set()
+                request.done.set()
+            prompt.destroy()
+        def check_pending():
+            if self.stop.is_set() or request.done.is_set():
+                finish()
+            else:
+                prompt.after(100,check_pending)
+        cancel=ttk.Button(buttons,text='取消',command=finish);cancel.pack(side='left',padx=6)
+        ttk.Button(buttons,text=f'按 {request.multiplier} 倍继续',command=lambda:finish(True)).pack(side='left')
+        prompt.protocol('WM_DELETE_WINDOW',finish)
+        prompt.bind('<Escape>',lambda _event:finish())
+        prompt.lift()
+        cancel.focus_set()
+        prompt.after(100,check_pending)
+
     def pump(self):
         try:
             while True:
                 key,value=self.q.get_nowait()
                 if key=='status':self.status.set(value)
                 elif key=='relic_chance':self.relic_chance.set(value)
+                elif key=='confirm_multiplier':self.show_multiplier_confirmation(value)
                 elif key=='log':
                     self.logs.configure(state='normal');self.logs.insert('end',time.strftime('%H:%M:%S ')+value+'\n');self.logs.see('end');self.logs.configure(state='disabled')
                 elif key=='devices':

@@ -1,5 +1,6 @@
 import json, os, re, subprocess, tempfile, time, math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from threading import Event
 from pathlib import Path
 from PIL import ImageChops, ImageOps, ImageStat
 import visual
@@ -164,12 +165,14 @@ def read_floor(lines):
         if match: return int(match.group(1))
     return None
 
+def parse_multiplier(text):
+    match=re.fullmatch(r'(\d{1,3})倍[场饧]?',compact(text))
+    return (int(match.group(1)) or None) if match else None
+
+
 def read_multiplier(lines):
-    values=[]
-    for line in lines:
-        match=re.fullmatch(r'(\d{1,3})倍[场饧]?',compact(line['text']))
-        if match: values.append(int(match.group(1)))
-    return values[0] if len(values)==1 else None
+    values={parsed for line in lines if (parsed:=parse_multiplier(line['text'])) is not None}
+    return values.pop() if len(values)==1 else None
 
 def forward_button_visible(image):
     if image is None: return False
@@ -270,13 +273,15 @@ def observe_game(image):
         lines=[line for line in lines if '胜率' not in compact(line['text'])]
         if chance is not None: lines.append({'text':f'我方胜率{chance}%','x':520,'y':1500,'w':300,'h':50})
         LAST_DETECTION['chance_reads']=readings
-    if kind=='home' and read_multiplier(lines) is None:
-        def parse_badge(text):
-            match=re.fullmatch(r'(\d{1,3})倍[场饧]?',compact(text))
-            return int(match.group(1)) if match else None
-        readings=_regional_numbers(image,(.63,.72,.92,.85),parse_badge)
+    if kind=='home':
+        full=read_multiplier(lines)
+        readings=_regional_numbers(image,(.63,.72,.92,.85),parse_multiplier,expected=full)
+        if full is not None: readings.append(full)
+        # Do not approve automatic 1× entry on a single full-screen read.
+        lines=[line for line in lines if parse_multiplier(line['text']) is None]
         if len(readings)>=2 and len(set(readings))==1:
-            lines.append({'text':f'{readings[0]}倍场','x':700,'y':1350,'w':150,'h':50})
+            lines.append({'text':f'{readings[0]}倍场','x':700,'y':1350,'w':180,'h':50})
+        LAST_DETECTION['multiplier_reads']=readings
     CURRENT_KIND=kind
     return kind,lines
 
@@ -472,7 +477,27 @@ class PendingRetreat:
         return max(ImageStat.Stat(diff).mean) <= 10 and retreat_button_visible(lines, image)
 
 
+@dataclass
+class MultiplierConfirmation:
+    multiplier: int
+    done: Event=field(default_factory=Event)
+    approved: bool=False
+
+
 class Runner:
+    def confirm_multiplier(self, hwnd, multiplier):
+        request=MultiplierConfirmation(multiplier)
+        self.q.put(('status',f'当前为 {multiplier} 倍场，等待确认；尚未开局。'))
+        self.q.put(('confirm_multiplier',request))
+        try:
+            while not self.stop.is_set():
+                if request.done.wait(.15):
+                    return request.approved and not self.stop.is_set()
+                require_focus(hwnd)
+            return False
+        finally:
+            request.done.set()
+
     def run_game(self,hwnd,catalog,a,b,continuous,observe):
         protected=False; pending={}; previous=None; repeat=0; last_action=0; unknown_since=None; recorded=False; entered=False
         last_detail=None
@@ -483,6 +508,8 @@ class Runner:
         last_treasure_read=None
         last_chance_summary=None
         retreat_pending=None
+        approved_multiplier=None
+        high_entry_deadline=None
 
         def report_chance(chance, decision, readings=None):
             nonlocal last_chance_summary
@@ -503,9 +530,26 @@ class Runner:
             if self.stop.is_set(): return
             self.q.put(('log',f'识别方式：{LAST_DETECTION.get("method","未知")}，匹配分数 {LAST_DETECTION.get("score",0):.2f}'))
             if kind=='enemy': self.q.put(('log','胜率校对读数：'+str(LAST_DETECTION.get('chance_reads',[]))))
-            if kind=='home': self.q.put(('log','主页文字辅助标识：'+('、'.join(home_signals(lines)) or '未读取到，参考图像判断')))
+            if kind=='home':
+                self.q.put(('log','主页文字辅助标识：'+('、'.join(home_signals(lines)) or '未读取到，参考图像判断')))
+                self.q.put(('log','倍率校对读数：'+str(LAST_DETECTION.get('multiplier_reads',[]))))
             self.q.put(('log','识别：'+kind+' | '+' / '.join(compact(x['text']) for x in lines)[:200]))
             frame_chance=read_chance(lines) if kind=='enemy' else None
+            multiplier=read_multiplier(lines) if kind=='home' else None
+            if approved_multiplier is not None and (kind!='home' or multiplier!=approved_multiplier):
+                raise RuntimeError('确认后活动主页或倍率发生变化（或读不清），未点击开局。请核对后重新启动。')
+            if high_entry_deadline is not None:
+                if kind in ('home','unknown'):
+                    last_detail=None; repeat=0
+                    if time.monotonic()>=high_entry_deadline:
+                        raise RuntimeError('高倍开局后未确认进入探险，已暂停，不重复点击。')
+                    continue
+                # Only allow the existing two-frame recognition to resume play.
+                if (kind, frame_chance) != last_detail and (kind,) != last_detail:
+                    if time.monotonic()>=high_entry_deadline:
+                        raise RuntimeError('高倍开局后画面仍无法稳定确认，已暂停。')
+                else:
+                    high_entry_deadline=None
             if retreat_pending is not None:
                 # Until the expected exit is observed, do not enter any other
                 # action branch, including the generic unknown-screen click.
@@ -516,7 +560,7 @@ class Runner:
                     self.q.put(('log',f'撤离确认成功：连续两帧识别为{label}。'))
                     self.q.put(('status','已确认撤离，继续检查活动画面。'))
                     retreat_pending=None
-                    last_detail=(kind,)
+                    last_detail=(kind,multiplier) if kind=='home' else (kind,)
                     repeat=1  # Feed the already confirmed screen to the normal flow.
                 else:
                     state.exit_kind=kind if kind in RETREAT_EXIT_SCREENS else None
@@ -539,11 +583,12 @@ class Runner:
                 report_chance(frame_chance,'等待确认，不操作' if frame_chance is None else '等待下一帧确认')
             else:
                 last_chance_summary=None
-            detail = (kind,frame_chance) if kind=='enemy' else (kind,)
+            detail = (kind,frame_chance) if kind=='enemy' else (kind,multiplier) if kind=='home' else (kind,)
             previous_treasure_read=last_treasure_read
             last_treasure_read=identify(lines,catalog) if kind=='treasure' else None
-            unread=not observe and ((kind=='enemy' and frame_chance is None) or (kind=='home' and read_multiplier(lines) is None))
+            unread=not observe and ((kind=='enemy' and frame_chance is None) or (kind=='home' and multiplier is None))
             if unread:
+                last_detail=None; repeat=0
                 if number_unread_since is None: number_unread_since=time.monotonic()
                 if time.monotonic()-number_unread_since>15: raise RuntimeError('画面已确认，但胜率或倍率连续读取不一致，已暂停。')
                 self.q.put(('log','画面已确认，数字仍需核对，重新读取中。'))
@@ -578,20 +623,37 @@ class Runner:
             if observe:
                 if kind=='enemy': report_chance(frame_chance,'仅观察，不点击')
                 label={'home':'活动主页','forward':'准备前进','enemy':'撤离/战斗选择','treasure':'宝藏展示','buff':'增益展示','result':'结算'}.get(kind,kind)
+                if kind=='home':
+                    label+=f'（{multiplier} 倍场）' if multiplier is not None else '（倍率未确认）'
                 self.q.put(('status',f'检查完成：{label}，没有操作。要自动探险请取消“仅观察”。'))
                 return
             if kind in ('forward','treasure','enemy','buff','result'): saw_expedition=True
             if not entered and kind in ('forward','treasure','enemy','buff','result'):
                 entered=True
                 self.q.put(('log','已接续本局；仅在确认图鉴刷新纪录后开启保护模式。'))
-            if kind=='home' and read_multiplier(lines)!=1:
-                raise RuntimeError('仅支持已识别的 1 倍场；请设置 1 倍并确认画面可识别。')
             if kind=='home':
                 if (recorded or saw_expedition) and not continuous:
                     self.q.put(('status','已回到活动主页，单局模式暂停。')); return
+                if multiplier>1 and approved_multiplier is None:
+                    self.q.put(('log',f'识别到 {multiplier} 倍场，等待用户确认。'))
+                    if not self.confirm_multiplier(hwnd,multiplier):
+                        if not self.stop.is_set():
+                            self.q.put(('status',f'已取消 {multiplier} 倍开局，没有点击。'))
+                            self.q.put(('log',f'已取消 {multiplier} 倍开局。'))
+                        return
+                    # Approval is for one entry at this specific multiplier.
+                    # Read two new consistent frames before actually clicking.
+                    approved_multiplier=multiplier
+                    last_detail=None; repeat=0
+                    continue
                 protected=False; pending={}; recorded=False; entered=True; saw_expedition=False
                 if not send_key(hwnd,'space',self.stop): return
-                self.q.put(('log','后台点击进入探险。'))
+                if multiplier>1:
+                    approved_multiplier=None
+                    high_entry_deadline=time.monotonic()+15
+                    self.q.put(('status',f'已按 {multiplier} 倍发出开局点击，等待进入探险。'))
+                    next_scan=time.monotonic()+1
+                self.q.put(('log',f'后台点击进入探险：{multiplier} 倍场。'))
             elif kind=='forward':
                 if not send_key(hwnd,'space',self.stop): return
                 self.q.put(('log','后台点击前进，继续每秒识别。'))
