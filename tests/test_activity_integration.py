@@ -67,6 +67,19 @@ class ActivityExclusionTests(unittest.TestCase):
                 ui.run_activity('钓鱼助手',fn,session=session,observe=True,max_size=960)
             transport.assert_called_once_with(session,fake_server.name,True,960)
             fn.assert_called_once_with(stream)
+            ui.q.reset_mock()
+            sentinel=object()
+            stream.on_tap(sentinel)
+            ui.q.put.assert_called_once_with(('tap_log',('钓鱼助手',sentinel)))
+
+    def test_tap_log_formats_named_action_and_both_coordinates(self):
+        record=app.activity_transport.TapRecord('retreat',12,(250,700),(125,350),811,True)
+        self.assertEqual(app.format_tap_log('遗迹探险',record),
+                         '[遗迹探险] 点击「撤离」：已发送｜安卓 (250, 700)｜视频 (125, 350)｜参考帧距点击 811 ms')
+        record=app.activity_transport.TapRecord('hunt_lock',12,(950,700),(475,350),None,False)
+        actual=app.format_tap_log('围猎萨满',record)
+        self.assertIn('点击「围猎：锁定」：发送失败',actual)
+        self.assertNotIn('参考帧',actual)
 
     def test_missing_scrcpy_server_does_not_start_fallback_activity(self):
         ui=self.ui()

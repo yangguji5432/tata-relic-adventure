@@ -83,6 +83,47 @@ class StreamTests(unittest.TestCase):
             if not stopped:
                 self.assertGreater(packets[0][4], packets[-1][4])
 
+    def test_shared_tap_log_uses_the_exact_coordinates_and_frame_age(self):
+        session=SimpleNamespace(raw_size=(224,384),point=lambda name:(110,300))
+        player=StreamSession(session,Mock(),None,observe=False)
+        player.size=(112,192)
+        player.control=Mock()
+        player.on_tap=Mock()
+        player.frame_time=100.0
+        player.latest=(100.1,None)
+        for target in ('retreat','fish_action','hunt_lock'):
+            with self.subTest(target=target):
+                with patch('activity_transport.time.perf_counter',return_value=100.125), \
+                     patch('activity_transport.time.time',return_value=123.25):
+                    self.assertTrue(player.tap(target))
+                record=player.on_tap.call_args.args[0]
+                self.assertEqual((record.name,record.started_at),(target,123.25))
+                self.assertEqual(record.android_point,(110,300))
+                packet=player.control.sendall.call_args.args[0]
+                xy=struct.unpack_from('>BBQiiHHHII',packet)[3:5]
+                self.assertEqual(record.stream_point,xy)
+                self.assertEqual(record.frame_age_ms,125)
+                self.assertTrue(record.sent)
+        self.assertEqual(player.on_tap.call_count,3)
+        self.assertEqual(player.control.sendall.call_count,3)
+
+    def test_unsent_work_is_not_logged_as_tap_and_socket_failure_is_visible(self):
+        session=SimpleNamespace(raw_size=(224,384),point=lambda name:(110,300))
+        player=StreamSession(session,Mock(),None,observe=False)
+        player.size=(112,192)
+        player.control=Mock()
+        player.on_tap=Mock()
+        player.frame_time=time.perf_counter()
+        player.latest=(player.frame_time,None)
+        self.assertFalse(player.tap('fish_action',lambda:False))
+        player.on_tap.assert_not_called()
+        player.control.sendall.assert_not_called()
+        player.control.sendall.side_effect=OSError('connection closed')
+        with self.assertRaisesRegex(OSError,'connection closed'):
+            player.tap('hunt_exit')
+        player.on_tap.assert_called_once()
+        self.assertFalse(player.on_tap.call_args.args[0].sent)
+
     def test_wait_for_frame_releases_at_fishing_deadline(self):
         player = StreamSession(Mock(), Mock(), None, observe=True)
         sentinel = object()

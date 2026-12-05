@@ -20,6 +20,20 @@ FISH_STREAM_LATENCY = 35
 POINT_LABELS={'开始探险':'home','准备前进':'forward','宝藏展示继续':'treasure','增益收下':'buff','结算收下':'result','撤离':'retreat','战斗':'fight','打开图鉴':'catalog','未知画面尝试继续':'unknown'}
 POINT_LABELS.update({'钓鱼：下钩/拉钩/黄条/收下':'fish_action','围猎：开始':'hunt_start','围猎：锁定':'hunt_lock','围猎：狂暴':'hunt_rage','围猎：退出':'hunt_exit'})
 
+TAP_LABELS={point:label for label,point in POINT_LABELS.items()}
+TAP_LABELS['unknown']='未知画面继续'
+
+
+def format_tap_log(activity, record):
+    target=TAP_LABELS.get(record.name,record.name)
+    outcome='已发送' if record.sent else '发送失败'
+    ax,ay=record.android_point
+    sx,sy=record.stream_point
+    frame_age=(f'｜参考帧距点击 {record.frame_age_ms} ms'
+               if record.frame_age_ms is not None else '')
+    return f'[{activity}] 点击「{target}」：{outcome}｜安卓 ({ax}, {ay})｜视频 ({sx}, {sy}){frame_age}'
+
+
 class App(engine.Runner):
     def __init__(self,root):
         self.root=root;root.title('塔塔冒险队活动助手');root.geometry('1000x980')
@@ -347,6 +361,7 @@ class App(engine.Runner):
             messagebox.showerror('无法运行',str(error));return
         def work():
             with activity_transport.transport(session,server,observe,max_size) as source:
+                source.on_tap=lambda record:self.q.put(('tap_log',(label,record)))
                 self.q.put(('log',f'{label}使用{STREAM_LABEL}。'))
                 fn(source)
         self.begin(label+' · '+STREAM_LABEL,work,delay)
@@ -475,8 +490,15 @@ class App(engine.Runner):
                 if key=='status':self.status.set(value)
                 elif key=='relic_chance':self.relic_chance.set(value)
                 elif key=='confirm_multiplier':self.show_multiplier_confirmation(value)
-                elif key=='log':
-                    self.logs.configure(state='normal');self.logs.insert('end',time.strftime('%H:%M:%S ')+value+'\n');self.logs.see('end');self.logs.configure(state='disabled')
+                elif key in ('log','tap_log'):
+                    if key=='tap_log':
+                        activity,record=value
+                        stamp=time.strftime('%H:%M:%S',time.localtime(record.started_at))
+                        stamp+=f'.{int((record.started_at % 1)*1000):03d} '
+                        value=format_tap_log(activity,record)
+                    else:
+                        stamp=time.strftime('%H:%M:%S ')
+                    self.logs.configure(state='normal');self.logs.insert('end',stamp+value+'\n');self.logs.see('end');self.logs.configure(state='disabled')
                 elif key=='devices':
                     self.device_box['values']=value
                     if self.serial.get() not in value:self.serial.set(next((s for s in value if s=='127.0.0.1:16384'),value[0] if value else ''))

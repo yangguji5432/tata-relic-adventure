@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -60,6 +61,16 @@ def touch_packet(action, x, y, width, height):
                        0 if action == 1 else 65535, 0, 0)
 
 
+@dataclass(frozen=True)
+class TapRecord:
+    name: str
+    started_at: float
+    android_point: tuple[int, int]
+    stream_point: tuple[int, int]
+    frame_age_ms: int | None
+    sent: bool
+
+
 class StreamSession:
     def __init__(self, session, watch, server, observe, max_size=1600):
         self.session = session
@@ -72,6 +83,7 @@ class StreamSession:
         self.condition = threading.Condition()
         self.closed = threading.Event()
         self.last_frame = None
+        self.on_tap = None
 
     def start(self):
         import av
@@ -206,10 +218,13 @@ class StreamSession:
         l, t, r, b = self.session.box()
         return round(l*w/aw), round(t*h/ah), round(r*w/aw), round(b*h/ah)
 
-    def packet_at(self, action, x, y):
+    def stream_point(self, x, y):
         w, h = self.size
         aw, ah = self.session.raw_size
-        return touch_packet(action, min(w-1, round(x*w/aw)), min(h-1, round(y*h/ah)), w, h)
+        return min(w-1, round(x*w/aw)), min(h-1, round(y*h/ah))
+
+    def packet_at(self, action, x, y):
+        return touch_packet(action, *self.stream_point(x, y), *self.size)
 
     def require_control(self):
         self.guard()
@@ -222,13 +237,28 @@ class StreamSession:
 
     def tap(self, name, before_input=None):
         self.require_control()
-        x, y = self.session.point(name)
-        packet = self.packet_at(0, x, y) + self.packet_at(1, x, y)
+        android_point = self.session.point(name)
+        stream_point = self.stream_point(*android_point)
+        packet = (touch_packet(0, *stream_point, *self.size)
+                  + touch_packet(1, *stream_point, *self.size))
         if before_input is not None:
             if not before_input() or time.perf_counter() - self.frame_time > FRESH_SECONDS:
                 return False
             self.guard()
-        self.control.sendall(packet)
+        on_tap = self.on_tap
+        if on_tap is None:
+            self.control.sendall(packet)
+        else:
+            started_at = time.time()
+            frame_time = getattr(self, 'frame_time', None)
+            frame_age_ms = (max(0, round((time.perf_counter()-frame_time)*1000))
+                            if frame_time is not None else None)
+            sent = False
+            try:
+                self.control.sendall(packet)
+                sent = True
+            finally:
+                on_tap(TapRecord(name, started_at, android_point, stream_point, frame_age_ms, sent))
         return True
 
     def swipe_catalog(self, down=True):
